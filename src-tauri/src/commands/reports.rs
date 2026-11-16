@@ -12,6 +12,7 @@ pub async fn list_report_schedules(
 fn resolve_trigger(trigger: Option<String>) -> String {
     match trigger.as_deref() {
         Some("change") => "change".to_string(),
+        Some("once") => "once".to_string(),
         _ => "interval".to_string(),
     }
 }
@@ -103,7 +104,12 @@ pub async fn delete_report_schedule(state: State<'_, AppState>, id: String) -> R
 /// (docs/RFC-source-hygiene.md; `fetched_at` is stamped by every reingest).
 const REPORT_REFRESH_FLOOR_MS: i64 = 60 * 60 * 1000;
 
-async fn refresh_notebook_urls(app: &AppHandle, state: &AppState, notebook_id: &str) {
+async fn refresh_notebook_urls(
+    app: &AppHandle,
+    state: &AppState,
+    notebook_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
     let sources = state.db.list_sources(notebook_id).await.unwrap_or_default();
     let now = crate::commands::now();
     for source in sources.iter().filter(|source| {
@@ -111,9 +117,17 @@ async fn refresh_notebook_urls(app: &AppHandle, state: &AppState, notebook_id: &
             && !source.url.is_empty()
             && now - source.fetched_at > REPORT_REFRESH_FLOOR_MS
     }) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let _ = app.emit("report://step", format!("Refreshing: {}", source.title));
         if let Ok(Some(existing)) = state.db.get_source(&source.id).await {
             if let Ok(extracted) = crate::capture::extract_url_rescued(&existing.url).await {
+                // Let an already-running mutation finish, but never start a new
+                // mutation after Stop or proceed to another network request.
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let _ = reingest(state, &existing, extracted, None, true).await;
             }
         }
@@ -277,7 +291,10 @@ pub(crate) async fn run_report_inner(
         return super::brief::run_brief(&app, state, schedule, &active.token).await;
     }
 
-    refresh_notebook_urls(&app, state, &schedule.notebook_id).await;
+    refresh_notebook_urls(&app, state, &schedule.notebook_id, &active.token).await;
+    if active.token.is_cancelled() {
+        return Err("Report stopped".into());
+    }
 
     // Read the most recent report as the prior run without changing history —
     // its content lets the model report changes since last time (its first
@@ -374,6 +391,13 @@ pub(super) async fn persist_report_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_shot_trigger_survives_settings_updates() {
+        assert_eq!(resolve_trigger(Some("once".into())), "once");
+        assert_eq!(resolve_trigger(Some("change".into())), "change");
+        assert_eq!(resolve_trigger(None), "interval");
+    }
 
     fn schedule(notebook_id: &str, name: &str) -> ReportSchedule {
         ReportSchedule {

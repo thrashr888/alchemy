@@ -8586,7 +8586,13 @@ pub(crate) async fn delete_home_thread(state: &AppState, thread_id: &str) -> Glo
 /// Save the previous Home answer as a note. Which notebook? The one the
 /// answer itself routes to — the text is the whole signal, and a corpus
 /// answer that draws on three notebooks has no single home otherwise.
-async fn save_home_note(app: &AppHandle, state: &AppState, thread_id: &str, title: &str) -> String {
+async fn save_home_note(
+    app: &AppHandle,
+    state: &AppState,
+    thread_id: &str,
+    title: &str,
+    notebook_id: Option<&str>,
+) -> String {
     if thread_id.is_empty() {
         return "There's no previous answer to save yet — ask something first.".into();
     }
@@ -8595,11 +8601,9 @@ async fn save_home_note(app: &AppHandle, state: &AppState, thread_id: &str, titl
         Err(err) => return format!("Couldn't read the conversation: {err:#}"),
     };
     // Skip tool confirmations — "that" means the last real answer.
-    let Some(last) = turns
-        .iter()
-        .rev()
-        .find(|t| t.role == "assistant" && t.kind != "tool" && t.kind != "error")
-    else {
+    let Some(last) = turns.iter().rev().find(|t| {
+        t.role == "assistant" && t.kind == "chat" && notebook_id.is_none_or(|id| t.scope == id)
+    }) else {
         return "There's no previous answer to save yet — ask something first.".into();
     };
     let title = if title.is_empty() {
@@ -8619,9 +8623,19 @@ async fn save_home_note(app: &AppHandle, state: &AppState, thread_id: &str, titl
         title.to_string()
     };
     meta_step(Some(app), "Choosing a notebook", true);
-    let (nb_id, nb_title) = match file_into_notebook(state, &title, &last.content, "").await {
-        Ok(dest) => dest,
-        Err(err) => return format!("Couldn't work out where to file that: {err}"),
+    let (nb_id, nb_title) = if let Some(id) = notebook_id {
+        match state.db.list_notebooks().await {
+            Ok(notebooks) => match notebooks.into_iter().find(|n| n.id == id) {
+                Some(n) => (n.id, n.title),
+                None => return "The selected notebook no longer exists.".into(),
+            },
+            Err(err) => return format!("Couldn't read the notebook: {err}"),
+        }
+    } else {
+        match file_into_notebook(state, &title, &last.content, "").await {
+            Ok(dest) => dest,
+            Err(err) => return format!("Couldn't work out where to file that: {err}"),
+        }
     };
     let ts = now();
     let note = Note {
@@ -13808,6 +13822,35 @@ async fn global_meta_route(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ask_everything(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    question: String,
+    history: Option<Vec<crate::ai::ChatTurn>>,
+    deep: Option<bool>,
+    config: Option<ChatConfig>,
+    thread_id: Option<String>,
+    notebook_id: Option<String>,
+) -> Result<MetaAnswer, String> {
+    crate::inference::notebook_scoped(
+        notebook_id.is_some(),
+        ask_everything_inner(
+            app,
+            window,
+            state,
+            question,
+            history,
+            deep,
+            config,
+            thread_id,
+            notebook_id,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_everything_inner(
     app: AppHandle,
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,

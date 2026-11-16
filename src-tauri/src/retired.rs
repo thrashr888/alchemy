@@ -81,6 +81,26 @@ fn backup(path: &Path, cards: &[RegistryCard]) -> Result<Vec<RegistryCard>> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
+// Never reuse a shared or archived fallback. A fresh unbound notebook is private.
+fn private_fallback(
+    notebooks: &[Notebook],
+    bindings: &std::collections::HashMap<String, crate::okf::OkfBinding>,
+) -> String {
+    for suffix in 0.. {
+        let id = if suffix == 0 {
+            "registry-preserved-notes".to_string()
+        } else {
+            format!("registry-preserved-notes-{suffix}")
+        };
+        if !bindings.get(&id).is_some_and(|b| b.shared)
+            && !notebooks.iter().any(|n| n.id == id && !n.status.is_empty())
+        {
+            return id;
+        }
+    }
+    unreachable!()
+}
+
 pub(crate) async fn migrate(db: &Db, dir: &Path) -> Result<()> {
     if db.kv_get(DONE).await?.is_some() {
         return Ok(());
@@ -91,6 +111,12 @@ pub(crate) async fn migrate(db: &Db, dir: &Path) -> Result<()> {
     }
     let cards = backup(&dir.join("registry-backup.json"), &cards)
         .context("Registry backup failed; original data retained")?;
+    // Bindings live beside lancedb. Fail closed if established metadata is unreadable.
+    let bindings = crate::okf::load_bindings_checked(
+        dir.parent()
+            .context("Registry database has no parent directory")?,
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut notebooks = db.list_notebooks().await?;
     let mut titles = BTreeMap::new();
     let mut origins = BTreeMap::new();
@@ -113,6 +139,7 @@ pub(crate) async fn migrate(db: &Db, dir: &Path) -> Result<()> {
             if notebooks
                 .iter()
                 .any(|n| n.id == a.notebook_id && n.status.is_empty())
+                && !bindings.get(&a.notebook_id).is_some_and(|b| b.shared)
             {
                 *owners.entry(a.notebook_id.clone()).or_default() += 1;
             }
@@ -121,7 +148,7 @@ pub(crate) async fn migrate(db: &Db, dir: &Path) -> Result<()> {
             .into_iter()
             .max_by_key(|(_, n)| *n)
             .map(|(id, _)| id)
-            .unwrap_or_else(|| "registry-preserved-notes".into());
+            .unwrap_or_else(|| private_fallback(&notebooks, &bindings));
         if !notebooks.iter().any(|n| n.id == owner) {
             let nb = Notebook {
                 id: owner.clone(),
@@ -194,10 +221,13 @@ pub(crate) async fn sync_preserved_notes(state: &crate::commands::AppState) -> R
         {
             continue;
         }
-        if crate::okf::binding_for_checked(&data_dir, &notebook.id)
-            .map_err(anyhow::Error::msg)?
-            .is_some()
+        if let Some(binding) =
+            crate::okf::binding_for_checked(&data_dir, &notebook.id).map_err(anyhow::Error::msg)?
         {
+            anyhow::ensure!(
+                !binding.shared,
+                "Preserved Registry notes in a shared notebook need review before folder export"
+            );
             crate::okf::write_bound(state, &notebook.id)
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -212,6 +242,74 @@ pub(crate) async fn sync_preserved_notes(state: &crate::commands::AppState) -> R
 mod tests {
     use super::*;
     use crate::models::{CardAttachment, CardFact};
+    #[tokio::test]
+    async fn migration_keeps_private_records_out_of_shared_destinations() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lancedb");
+        let db = Db::open(&dir).await.unwrap();
+        for id in ["shared", "registry-preserved-notes"] {
+            db.create_notebook(&Notebook {
+                id: id.into(),
+                title: id.into(),
+                created_at: 1,
+                updated_at: 1,
+                color: String::new(),
+                icon: String::new(),
+                cover: String::new(),
+                status: String::new(),
+                growth_web: false,
+                source_count: 0,
+                note_count: 0,
+                report_count: 0,
+                built_in: false,
+            })
+            .await
+            .unwrap();
+            crate::okf::set_binding_checked(
+                root.path(),
+                id,
+                Some(crate::okf::OkfBinding {
+                    shared: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        }
+        db.add_registry_card(&RegistryCard {
+            id: "private".into(),
+            kind: "policy".into(),
+            name: "Private".into(),
+            identifiers: String::new(),
+            note: "Private annotation".into(),
+            facts: vec![],
+            attachments: vec![CardAttachment {
+                notebook_id: "shared".into(),
+                source_id: "s".into(),
+                status: "confirmed".into(),
+                matched: "manual".into(),
+                at: 1,
+            }],
+            origin: String::new(),
+            triage: String::new(),
+            mentions: 0,
+            surfaced: false,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .await
+        .unwrap();
+        migrate(&db, &dir).await.unwrap();
+        let note = db.get_note(&note_id("private")).await.unwrap().unwrap();
+        assert_eq!(note.notebook_id, "registry-preserved-notes-1");
+        assert!(db.list_notes("shared").await.unwrap().is_empty());
+        assert!(db
+            .list_notes("registry-preserved-notes")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(note.content.contains("Private annotation"));
+    }
+
     #[tokio::test]
     async fn migration_is_recoverable_preserves_edits_and_does_not_promote_suggestions() {
         let dir = std::env::temp_dir().join(format!("alchemy-retire-{}", uuid::Uuid::new_v4()));

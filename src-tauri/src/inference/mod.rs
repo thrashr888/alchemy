@@ -19,6 +19,7 @@ pub fn activity_running() -> Vec<ActivityItem> {
 }
 
 mod agent_cli;
+pub(crate) use agent_cli::notebook_scoped;
 pub mod budget;
 mod fm;
 mod gateway;

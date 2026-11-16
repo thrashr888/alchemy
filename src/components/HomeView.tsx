@@ -1278,7 +1278,8 @@ export function HomeView({ onOpenSettings }: { onOpenSettings: () => void }) {
         Search in
         <select aria-label="Chat notebook scope" value={chatScope} disabled={chat.loading} onChange={(e) => setChatScope(e.target.value)} className="rounded-md border border-border bg-background px-2 py-1 text-foreground focus-visible:outline focus-visible:outline-ring">
           <option value="">All notebooks</option>
-          {notebooks.filter((n) => !n.status).map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+          {chatScope && !notebooks.some((n) => n.id === chatScope) && <option value={chatScope}>Unavailable notebook</option>}
+          {notebooks.filter((n) => !n.status || n.id === chatScope).map((n) => <option key={n.id} value={n.id}>{n.title}{n.status ? " (archived)" : ""}</option>)}
         </select>
       </label>
       <Composer

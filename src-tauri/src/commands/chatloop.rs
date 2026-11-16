@@ -659,6 +659,36 @@ async fn dispatch(
         surface,
         ..
     } = asker;
+    if let Surface::Home {
+        thread_id,
+        notebook_id: Some(id),
+    } = surface
+    {
+        if name == "save_note" {
+            let title = arg(args, "title");
+            if title.is_empty() {
+                return ToolReply::say("error: title is required");
+            }
+            if !asker
+                .approve(
+                    state,
+                    name,
+                    format!("save the previous answer as a note, “{title}”"),
+                    Vec::new(),
+                    args,
+                )
+                .await
+            {
+                return declined_reply("Didn't save the note — you said No.");
+            }
+            let reply = save_home_note(app, state, thread_id, title, Some(id)).await;
+            return ToolReply {
+                text: reply.clone(),
+                reply: Some(reply),
+                ..Default::default()
+            };
+        }
+    }
     let thread_id = match surface {
         Surface::Home {
             thread_id,
@@ -832,7 +862,7 @@ async fn dispatch(
             if !asker.approve(state, name, action, Vec::new(), args).await {
                 return declined_reply("Didn't save the note — you said No.");
             }
-            let reply = save_home_note(app, state, thread_id, title).await;
+            let reply = save_home_note(app, state, thread_id, title, None).await;
             ToolReply {
                 text: reply.clone(),
                 reply: Some(reply),
