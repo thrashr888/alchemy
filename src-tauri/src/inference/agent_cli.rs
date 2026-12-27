@@ -817,6 +817,22 @@ pub async fn list_agent_models(kind: AgentKind) -> Vec<String> {
     models
 }
 
+tokio::task_local! {
+    static NOTEBOOK_SCOPED: bool;
+}
+
+pub(crate) async fn notebook_scoped<F: std::future::Future>(scoped: bool, future: F) -> F::Output {
+    NOTEBOOK_SCOPED.scope(scoped, future).await
+}
+
+fn scoped_agent_allowed(kind: AgentKind) -> bool {
+    // Claude suppresses every configured MCP server with --strict-mcp-config.
+    // Copilot only enumerates known servers and fails open on unreadable config,
+    // so it cannot establish this boundary. Other CLIs must not inherit a
+    // global corpus connection in a scoped turn.
+    matches!(kind, AgentKind::Claude)
+}
+
 #[derive(Clone)]
 pub struct AgentCli {
     kind: AgentKind,
@@ -1048,7 +1064,15 @@ impl AgentCli {
         // The user's own `alchemy` entry carries the full token, so each CLI
         // that can take a server on the command line gets the read-only one
         // in its place; the rest keep their own configuration.
-        let handoff = crate::mcp::read_handoff();
+        let scoped = NOTEBOOK_SCOPED.try_with(|value| *value).unwrap_or(false);
+        if scoped && !scoped_agent_allowed(self.kind) {
+            anyhow::bail!("This agent cannot isolate notebook access yet. Choose a local or gateway model, or Claude for notebook-scoped chat.");
+        }
+        let handoff = if scoped {
+            None
+        } else {
+            crate::mcp::read_handoff()
+        };
         // Held to the end of the run, like the system-prompt file: the CLI reads
         // it after spawn.
         let mut _mcp_file: Option<tempfile::NamedTempFile> = None;
@@ -1736,6 +1760,25 @@ mod tests {
 
     /// codex's real config shape. A `model` under a profile table is not the
     /// default and must not be mistaken for one.
+    #[tokio::test]
+    async fn scoped_turn_boundary_is_task_local_and_restored() {
+        assert!(!NOTEBOOK_SCOPED.try_with(|v| *v).unwrap_or(false));
+        notebook_scoped(true, async {
+            assert!(NOTEBOOK_SCOPED.with(|v| *v));
+            notebook_scoped(false, async {
+                assert!(!NOTEBOOK_SCOPED.with(|v| *v));
+            })
+            .await;
+            assert!(NOTEBOOK_SCOPED.with(|v| *v));
+        })
+        .await;
+        assert!(!NOTEBOOK_SCOPED.try_with(|v| *v).unwrap_or(false));
+        assert!(scoped_agent_allowed(AgentKind::Claude));
+        assert!(!scoped_agent_allowed(AgentKind::Copilot));
+        assert!(!scoped_agent_allowed(AgentKind::Codex));
+        assert!(!scoped_agent_allowed(AgentKind::Pi));
+    }
+
     #[test]
     fn a_clis_default_model_comes_from_its_own_top_level_config() {
         let parse = |text: &str| -> Option<String> {
